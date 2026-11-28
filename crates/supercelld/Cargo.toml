@@ -13,3 +13,7 @@ rusqlite = { workspace = true, features = ["bundled"] }
 reqwest = { workspace = true, features = ["rustls-tls", "json"] }
 serde.workspace = true
 serde_json.workspace = true
+
+# Optional CORS for the Tauri desktop shell (the webview origin is a
+# different port than the API). Small feature set on purpose.
+tower-http = { version = "0.6", default-features = false, features = ["cors"] }

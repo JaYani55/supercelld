@@ -13,8 +13,20 @@ the structured graph:
 | `edges` | Graph links derived from Obsidian `[[wikilinks]]` / `resolvedLinks` |
 | `chunks` | Retrieval-sized text chunks of node content |
 | `FTS5 index` | Full-text search over node/chunk content (hybrid vector mode) |
-| `Topic Index` | Topic entries the CLEF classifier maps queries against |
+| `Topic Index` | Topic → entry-path mapping the CLEF classifier picks from. Notes without explicit `topics:` frontmatter are indexed under their title so every node stays reachable (see `00_CORE/CORE.md`) |
 | Int8 vector BLOBs | Optional in-memory vectors loaded at cell wake (hybrid mode only) |
+
+## Prototype Cell Schema (implemented in `crates/supercelld`)
+
+The prototype implements the tables above with these concrete shapes:
+
+- `nodes(id, path UNIQUE, title, content, summary, topics JSON)`
+- `edges(src → nodes.id, dst → nodes.id, UNIQUE(src,dst))` — resolved
+  case-insensitive `[[wikilinks]]`
+- `chunks(id, node_id, idx, text)` + `chunks_fts` (FTS5 external content)
+- `topic_index(topic PRIMARY KEY, entry_path)`
+- Processing-logs: **not persisted** — an in-memory capped ring buffer
+  (300 entries, newest first) served by `GET /cells/:id/logs`.
 
 ## Marketplace Ontology (control plane, celld-hosted D1)
 

@@ -5,9 +5,26 @@
 use crate::clef::{ClefClient, ClefMode};
 use anyhow::{Context, Result};
 use rusqlite::Connection;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
+
+/// Per-cell activity ring-buffer size.
+const MAX_LOGS: usize = 300;
+
+/// One cell-activity entry. Every action inside a cell is bundled under
+/// `processing-logs` (created notes, commits, CLEF decisions, queries, …).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LogEntry {
+    /// Unix milliseconds.
+    pub ts: u64,
+    /// Logical action name (stable identifier, e.g. "note_written").
+    pub action: String,
+    pub bundle: String,
+    pub detail: serde_json::Value,
+}
 
 pub struct Cell {
     pub id: String,
@@ -19,6 +36,8 @@ pub struct Cell {
     pub clef: Arc<ClefClient>,
     /// Clef activation status, refreshed at spin-up.
     pub clef_status: RwLock<ClefStatus>,
+    /// Processing-logs bundle: newest-first ring buffer of cell activity.
+    logs: RwLock<VecDeque<LogEntry>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -67,6 +86,7 @@ impl Cell {
                 mode: None,
                 detail: "spinning up".into(),
             }),
+            logs: RwLock::new(VecDeque::new()),
         }))
     }
 
@@ -90,12 +110,34 @@ impl Cell {
                 mode: None,
                 detail: "spinning up".into(),
             }),
+            logs: RwLock::new(VecDeque::new()),
         }))
     }
 
     /// Path of the notes workspace.
     pub fn notes_dir(&self) -> PathBuf {
         self.dir.join("notes")
+    }
+
+    /// Record one processing-logs entry (newest first, capped ring buffer).
+    pub async fn add_log(&self, action: &str, detail: serde_json::Value) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut logs = self.logs.write().await;
+        logs.push_front(LogEntry {
+            ts,
+            action: action.to_string(),
+            bundle: "processing-logs".to_string(),
+            detail,
+        });
+        logs.truncate(MAX_LOGS);
+    }
+
+    /// Newest-first snapshot of the processing-logs bundle.
+    pub async fn logs(&self) -> Vec<LogEntry> {
+        self.logs.read().await.iter().cloned().collect()
     }
 
     /// Write one note into the workspace, then commit the graph atomically
@@ -112,6 +154,11 @@ impl Cell {
             .with_context(|| format!("writing note {}", file.display()))?;
 
         let note = parse_note(stem, content)?;
+        self.add_log(
+            "note_written",
+            serde_json::json!({"path": note.path, "topics": note.topics, "links": note.links}),
+        )
+        .await;
         self.commit_graph().await?;
         Ok(note)
     }
@@ -156,7 +203,15 @@ impl Cell {
                 }
 
                 // Topic Index: one row per topic, entry note = the note itself.
-                for topic in &note.topics {
+                // NOTES WITHOUT TOPICS: CLEF picks entry points from the Topic
+                // Index, so a topicless note would be unreachable and
+                // unqueryable. Index those under their title instead.
+                let topic_keys: Vec<String> = if note.topics.is_empty() {
+                    vec![note.title.clone()]
+                } else {
+                    note.topics.clone()
+                };
+                for topic in &topic_keys {
                     conn.execute(
                         "INSERT OR REPLACE INTO topic_index (topic, entry_path) VALUES (?1, ?2)",
                         rusqlite::params![topic, note.path],
@@ -181,6 +236,9 @@ impl Cell {
         match result {
             Ok(()) => {
                 conn.execute_batch("COMMIT")?;
+                drop(conn);
+                self.add_log("graph_committed", serde_json::json!({"nodes": n}))
+                    .await;
                 Ok(n)
             }
             Err(e) => {
@@ -190,11 +248,68 @@ impl Cell {
         }
     }
 
+    /// Reader: delete a note file from the workspace and commit the graph.
+    pub async fn delete_note(&self, note: &str) -> Result<()> {
+        anyhow::ensure!(
+            !note.contains("..") && !note.contains('\\') && !note.starts_with('/'),
+            "invalid note path"
+        );
+        let stem = note.trim().trim_end_matches(".md");
+        anyhow::ensure!(!stem.is_empty(), "note path must not be empty");
+        let file = self.notes_dir().join(format!("{stem}.md"));
+        std::fs::remove_file(&file)
+            .with_context(|| format!("deleting note {}", file.display()))?;
+        self.add_log("note_deleted", serde_json::json!({"path": stem}))
+            .await;
+        self.commit_graph().await?;
+        Ok(())
+    }
+
     fn read_notes(&self) -> Result<Vec<Note>> {
         let mut notes = Vec::new();
         let notes_dir = self.notes_dir();
         collect_md_files(&notes_dir, &notes_dir, &mut notes)?;
         Ok(notes)
+    }
+
+    /// Reader: list every note in the workspace with parsed metadata.
+    pub async fn list_notes(&self) -> Result<Vec<NoteMeta>> {
+        let mut metas: Vec<NoteMeta> = self
+            .read_notes()?
+            .into_iter()
+            .map(|n| NoteMeta {
+                path: n.path,
+                title: n.title,
+                topics: n.topics,
+                links: n.links,
+            })
+            .collect();
+        metas.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+        Ok(metas)
+    }
+
+    /// Reader: return a note's raw Markdown (frontmatter included) plus its
+    /// parsed metadata.
+    pub async fn read_note(&self, note: &str) -> Result<(NoteMeta, String)> {
+        // Reader accepts flat stems only — the workspace is flat in the UI.
+        anyhow::ensure!(
+            !note.contains('"') && !note.contains("..") && !note.starts_with('/'),
+            "invalid note path"
+        );
+        let stem = note.trim().trim_end_matches(".md");
+        let file = self.notes_dir().join(format!("{stem}.md"));
+        let raw = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading note {}", file.display()))?;
+        let n = parse_note(stem, &raw)?;
+        Ok((
+            NoteMeta {
+                path: n.path,
+                title: n.title,
+                topics: n.topics,
+                links: n.links,
+            },
+            raw,
+        ))
     }
 
     /// List topics currently in the Topic Index.
@@ -279,6 +394,8 @@ impl Cell {
                 mode: None,
                 detail: format!("graph rebuild failed: {e}"),
             };
+            self.add_log("spin_up_failed", serde_json::json!({"error": e.to_string()}))
+                .await;
             return;
         }
 
@@ -286,16 +403,28 @@ impl Cell {
         let detail = match self.clef.check_model().await {
             Ok(true) => match self.clef.warm_up().await {
                 Ok(()) => {
+                    self.add_log(
+                        "clef_activated",
+                        serde_json::json!({"model": self.clef.model}),
+                    )
+                    .await;
                     ClefStatus {
                         active: true,
                         mode: Some(ClefMode::LmStudio),
                         detail: format!("CLEF active via LM Studio ({})", self.clef.model),
                     }
                 }
-                Err(e) => ClefStatus {
-                    active: false,
-                    mode: None,
-                    detail: format!("CLEF warm-up failed: {e}"),
+                Err(e) => {
+                    self.add_log(
+                        "clef_warmup_failed",
+                        serde_json::json!({"error": e.to_string()}),
+                    )
+                    .await;
+                    ClefStatus {
+                        active: false,
+                        mode: None,
+                        detail: format!("CLEF warm-up failed: {e}"),
+                    }
                 },
             },
             Ok(false) => ClefStatus {
@@ -320,6 +449,15 @@ pub struct QueryNode {
     pub content: String,
     pub summary: String,
     pub hop: u32,
+}
+
+/// Note metadata for the workspace reader.
+#[derive(Debug, serde::Serialize)]
+pub struct NoteMeta {
+    pub path: String,
+    pub title: String,
+    pub topics: Vec<String>,
+    pub links: Vec<String>,
 }
 
 /// Query result projection: full markdown for primary nodes, summaries for deeper hops.

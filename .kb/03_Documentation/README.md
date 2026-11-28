@@ -46,3 +46,30 @@
 - **Hot KBs** — each cell is single-threaded; a Valkey or celld KV cache in
   front of the Router Worker absorbs high-concurrency read spikes without
   bottlenecking popular KBs.
+
+### 4. Prototype Desktop Workflow (current build)
+
+The Tauri desktop app (see `02_Components/Specy.md` for the API map) lets a
+creator exercise the pipeline locally:
+
+1. **Create a cell** — Cells tab → name → "Create cell". The embedded
+   server creates the workspace (`notes/` + `graph.db`) and activates the
+   local CLEF classifier via LM Studio; the CLEF badge must show "active".
+2. **Author notes** — Reader tab: "New note" opens a frontmatter template
+   (set `topics: [..]`!), or "Import .md files" for existing Markdown.
+   Saving/importing triggers the atomic graph commit — notes are live
+   immediately. Imported files **without** frontmatter are only indexed
+   under their title; the UI shows an amber notice asking you to add
+   `topics:` (without topics CLEF can barely target them).
+3. **Query the KB** — Query tab: ask a question; the CLEF decision panel
+   shows mode, chosen topic, confidence, depth and entry notes; results are
+   full Markdown for entry nodes and summaries for graph hops.
+4. **Watch the Processing Logs** — the Query tab's Processing Logs panel
+   live-streams every action inside the selected cell (writes, commits,
+   CLEF decisions, queries) — the primary debugging surface for retrieval
+   problems.
+
+Running locally: headless server `cargo run -p supercelld` (port 8787,
+`supercelld-data/`), desktop `npm run tauri dev` in `apps/desktop`
+(per-user app-data dir). LM Studio with `cloudflare_clef-flash` loaded is
+required for CLEF; without it queries fall back to a keyword heuristic.

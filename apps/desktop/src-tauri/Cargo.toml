@@ -1,0 +1,21 @@
+[package]
+name = "supercelld-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "SupercellD desktop shell"
+
+# Standalone crate: Tauri's dependency tree is separate from the celld
+# workspace's [workspace.dependencies] pinning.
+[workspace]
+
+[lib]
+# `*_lib` avoids the bin/lib .pdb output-filename collision on Windows.
+name = "supercelld_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+supercelld = { path = "../../../crates/supercelld" }
