@@ -1,0 +1,15 @@
+[package]
+name = "supercelld"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "SupercellD prototype: composable KB cells with CLEF adaptive retrieval over MCP-style HTTP"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["full"] }
+rusqlite = { workspace = true, features = ["bundled"] }
+reqwest = { workspace = true, features = ["rustls-tls", "json"] }
+serde.workspace = true
+serde_json.workspace = true

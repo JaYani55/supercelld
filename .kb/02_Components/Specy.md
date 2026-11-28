@@ -19,9 +19,17 @@
 
 - **TLS / ingress**: Caddy or Traefik terminates TLS and forwards MCP requests
   to a **stateless Router Worker** running on celld.
-- **Query classifier**: **CLEF** — a single classifier model (Cloudflare
-  JeV-like) that reads a KB's Topic Index and selects topic, adaptive depth
-  (0 for narrow lookups, 1–3 for broad questions), and a `max_nodes` cap.
+- **Query classifier: CLEF** (`cloudflare_clef-flash`) — a single decision
+  model served locally through LM Studio (`http://127.0.0.1:1234`).
+  - Decision models are **not** served at `/v1/chat/completions` (which
+    errors with "No models loaded"). The contract is
+    `POST /v1/decisions` with `{model, input: [{role, content}],
+    questions: [{type: "choice", instructions, choices: [{value}]}]}`;
+    `system` role messages are rejected in `input`.
+  - The reply carries a probability distribution over choices plus a
+    `confidence` — high confidence = narrow lookup (depth 0), low confidence
+    = broad question (depth 1–3, multiple entry notes).
+  - Models in the catalog still need loading (`lms load` or a probe request).
 - **Cache**: **Valkey** or **celld KV** placed in front of the Router Worker
   to absorb high-concurrency read spikes on hot KBs.
 - **Client tooling**: **Obsidian** plugin ("Publish KB") + REST automations
